@@ -7,6 +7,7 @@ Notion → index.html 本棚同期スクリプト
   python sync_notion.py --debug  # 最初の1件のプロパティを全て表示
 """
 
+import html as html_lib
 import json
 import re
 import sys
@@ -24,6 +25,11 @@ HTML_PATH   = SCRIPT_DIR / "index.html"
 # 対象フィルター
 IMPORTANCE_PROP  = "個人的重要度"
 IMPORTANCE_VALUE = "★★★ 最重要"
+
+# サイトの「大島晋の考察」欄に出すのはこのプロパティだけ。
+# 「私的メモ」は非公開のまま、サイトには一切出さない。
+PUBLIC_COMMENT_PROP = "公開用コメント"
+EMPTY_COMMENT_HTML  = '<p class="text-zinc-400 text-sm">（コメント準備中）</p>'
 
 # 本の色（ローテーション用）
 COLORS = ["wine", "forest", "navy", "charcoal", "ivory"]  # plum は新刊コーナー専用にしない場合は追加してもOK
@@ -98,7 +104,9 @@ def find_title(props):
     """title 型プロパティの値（プロパティ名を問わず）"""
     for val in props.values():
         if val.get("type") == "title":
-            return "".join(t.get("plain_text", "") for t in val.get("title", []))
+            title = "".join(t.get("plain_text", "") for t in val.get("title", []))
+            # Web クリップ時に付く「 - ClinicalKey」「 - PMC」などのサイト名を外す
+            return re.sub(r"\s+-\s+(ClinicalKey|PMC|PubMed|ScienceDirect)\s*$", "", title)
     return ""
 
 def get_text(props, key):
@@ -211,7 +219,6 @@ def build_paper_data_entry(key, page):
     year     = str(get_number(props, "発行年") or "")
     doi      = get_url(props, "URL/DOI")
     summary  = get_text(props, "Notion AI要約")
-    memo     = get_text(props, "私的メモ")
     disease  = "、".join(get_multi_select(props, "対象疾患"))   # multi_select
     design   = get_select(props, "研究デザイン")
     n        = get_number(props, "症例数")
@@ -232,12 +239,7 @@ def build_paper_data_entry(key, page):
             + '</div></div></div>'
         )
 
-    memo_html = (
-        f'<p><span class="inline-block text-[10px] bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded mr-2 align-middle font-semibold tracking-wider">'
-        f'大島の私見</span>{esc(memo)}</p>'
-        if memo else
-        '<p class="text-zinc-400 text-sm">（コメント準備中）</p>'
-    )
+    memo_html = build_commentary_html(props)
 
     return (
         f'            {key}: {{\n'
@@ -249,6 +251,41 @@ def build_paper_data_entry(key, page):
         f'                commentary: `{memo_html}`\n'
         f'            }}'
     )
+
+def build_commentary_html(props):
+    """「公開用コメント」から考察欄の HTML を作る。空なら「コメント準備中」。
+    「私的メモ」は読まない（非公開のため）。"""
+    comment = get_text(props, PUBLIC_COMMENT_PROP).strip()
+    if not comment:
+        return EMPTY_COMMENT_HTML
+    paras = [p.strip() for p in re.split(r"\n\s*\n", comment) if p.strip()]
+    body = "".join(
+        f'<p>{esc(html_lib.escape(p)).replace(chr(10), "<br>")}</p>' for p in paras
+    )
+    return body
+
+def refresh_commentary(html, pages):
+    """既に本棚にある論文の考察欄を、Notion の「公開用コメント」で上書きする"""
+    id_to_key = {}
+    for m in re.finditer(r'<article[^>]*?data-paper="([^"]+)"[^>]*?data-notion-id="([^"]+)"', html, re.DOTALL):
+        id_to_key[m.group(2)] = m.group(1)
+    start = html.find("const paperData")
+    end   = html.find("const bookPreviews")
+    if start == -1 or end == -1:
+        return html, 0
+    block = html[start:end]
+    changed = 0
+    for page in pages:
+        key = id_to_key.get(page["id"])
+        if not key:
+            continue
+        new_c = build_commentary_html(page["properties"])
+        pat = re.compile(r'(\n\s+' + re.escape(key) + r': \{.*?commentary: `)(.*?)(`)', re.DOTALL)
+        m = pat.search(block)
+        if m and m.group(2) != new_c:
+            block = block[:m.start(2)] + new_c + block[m.end(2):]
+            changed += 1
+    return html[:start] + block + html[end:], changed
 
 def build_preview_entry(key, page):
     props   = page["properties"]
@@ -340,11 +377,19 @@ def main():
     existing_ids = get_existing_notion_ids(html)
     used_colors  = get_used_colors(html)
 
+    html, n_refreshed = refresh_commentary(html, pages)
+    if n_refreshed:
+        print(f"📝 公開用コメントを更新: {n_refreshed} 件")
+
     new_pages = [p for p in pages if p["id"] not in existing_ids]
     print(f"✨ 新規追加: {len(new_pages)} 件  (スキップ: {len(pages) - len(new_pages)} 件)")
 
     if not new_pages:
-        print("✅ 追加対象なし。最新の状態です。")
+        if n_refreshed:
+            HTML_PATH.write_text(html, encoding="utf-8")
+            print("✅ 考察欄を更新しました。")
+        else:
+            print("✅ 追加対象なし。最新の状態です。")
         return
 
     books_html = ""
